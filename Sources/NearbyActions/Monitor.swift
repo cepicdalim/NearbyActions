@@ -68,12 +68,11 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
     @Published var showSettings = false
     private var central: CBCentralManager!
     private var engine = PresenceEngine()
+    private var signalFilter = SignalFilter()
     private var lastSeen: Date?
     private var lastUpdate: Date?
-    private var variance = 10.0
-    private var velocity = 0.0
     private var samples: [Double] = []
-    private var lastAction: (Presence, Date)?
+    private var actionCooldown = ActionCooldown()
     private var timer: Timer?
     private var scanAllowsDuplicates: Bool?
     private var sleeping = false
@@ -142,8 +141,8 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
 
     func reset() {
         if isVisible { objectWillChange.send() }
-        engine.reset(); presence = .unknown; filtered = nil; lastSeen = nil; lastUpdate = nil
-        variance = 10; velocity = 0; samples = []; learningCount = 0; history = []
+        engine.reset(); signalFilter.reset(); actionCooldown.cancelPending(); presence = .unknown; filtered = nil; lastSeen = nil; lastUpdate = nil
+        samples = []; learningCount = 0; history = []
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -180,14 +179,8 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
 
     private func ingest(_ raw: Double, now: Date) {
         if isVisible { objectWillChange.send() }
-        let dt = max(0.1, min(10, now.timeIntervalSince(lastUpdate ?? now)))
         let noise: Double = settings.preset == "Responsive" ? 4 : settings.preset == "Stable" ? 25 : 10
-        let prediction = (filtered ?? raw) + velocity * dt
-        variance += dt * 2
-        let gain = variance / (variance + noise)
-        let value = prediction + gain * (raw - prediction)
-        velocity = velocity * 0.8 + ((value - (filtered ?? value)) / dt) * 0.2
-        variance *= 1 - gain
+        let value = signalFilter.update(raw, noise: noise, now: now)
         filtered = value; lastUpdate = now
         history.append(SignalPoint(time: now, value: value))
         history.removeAll { now.timeIntervalSince($0.time) > 40 }
@@ -212,7 +205,10 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
             if isVisible { objectWillChange.send() }
             presence = engine.presence
         }
-        if let event { trigger(event, now: now) }
+        if let event {
+            actionCooldown.cancelPending()
+            trigger(event, now: now)
+        }
     }
 
     private func tick() {
@@ -233,6 +229,9 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
             evaluate(-110, now: now)
         } else if age <= 10 { evaluate(value, now: now) }
         else { engine.cancelPending() }
+        if (presence == .away || age <= 10), let event = actionCooldown.ready(currentPresence: presence, now: now, cooldown: settings.cooldown) {
+            trigger(event, now: now)
+        }
     }
 
     private func scheduleAllows(_ now: Date) -> Bool {
@@ -246,7 +245,10 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
     private func trigger(_ event: Presence, now: Date) {
         let action = event == .away ? settings.away : settings.back
         guard action.enabled, !action.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, scheduleAllows(now) else { return }
-        if let lastAction, lastAction.0 != event, now.timeIntervalSince(lastAction.1) < settings.cooldown { return }
+        guard actionCooldown.request(event, now: now, cooldown: settings.cooldown) else {
+            feedback = "Shortcut waiting for cooldown"
+            return
+        }
         if action.skipLocked {
             guard let session = CGSessionCopyCurrentDictionary() as? [String: Any], let locked = session["CGSSessionScreenIsLocked"] as? Bool else {
                 feedback = "Shortcut skipped: screen lock state is unknown"
@@ -257,7 +259,7 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
                 return
             }
         }
-        lastAction = (event, now)
+        actionCooldown.record(event, now: now)
         runShortcut(action.name)
     }
 
