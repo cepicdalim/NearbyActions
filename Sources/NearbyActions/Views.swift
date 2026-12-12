@@ -13,7 +13,7 @@ struct MainView: View {
                 Circle().fill(monitor.presence == .present ? Color.green : monitor.presence == .away ? Color.red : Color.orange).frame(width: 9, height: 9)
                 VStack(alignment: .leading) {
                     Text(monitor.devices.first(where: { $0.id == monitor.selected })?.name ?? (monitor.selected == nil ? "Select a device" : "Selected device")).font(.headline)
-                    Text(monitor.selected == nil ? monitor.bluetooth : monitor.presence == .unknown ? "Waiting for signal" : monitor.presence == .present ? "Device is nearby" : "Device is away").font(.caption).foregroundStyle(.secondary)
+                    Text(monitor.selected == nil || monitor.bluetooth != "Bluetooth on" ? monitor.bluetooth : monitor.filtered == nil || monitor.presence == .unknown ? "Waiting for signal" : monitor.presence == .present ? "Device is nearby" : "Device is away").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if let signal = monitor.filtered { Text("\(Int(signal)) dBm").monospacedDigit().foregroundStyle(.secondary) }

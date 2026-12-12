@@ -36,6 +36,21 @@ final class PresenceEngineTests: XCTestCase {
         XCTAssertEqual(engine.update(signal: -70, threshold: -65, awayOffset: 3, returnOffset: 3, delay: 5, now: start.addingTimeInterval(25)), .away)
     }
 
+    func testInterruptionKeepsPresenceButRestartsDelay() {
+        var engine = PresenceEngine()
+        let start = Date(timeIntervalSince1970: 0)
+        func update(_ signal: Double, _ seconds: Double) -> Presence? {
+            engine.update(signal: signal, threshold: -65, awayOffset: 3, returnOffset: 3, delay: 10, now: start.addingTimeInterval(seconds))
+        }
+        XCTAssertNil(update(-50, 0))
+        XCTAssertNil(update(-70, 1))
+        engine.cancelPending()
+        XCTAssertEqual(engine.presence, .present)
+        XCTAssertNil(update(-70, 30))
+        XCTAssertNil(update(-70, 39))
+        XCTAssertEqual(update(-70, 40), .away)
+    }
+
     func testReturnAfterSignalLoss() {
         var engine = PresenceEngine()
         var filter = SignalFilter()

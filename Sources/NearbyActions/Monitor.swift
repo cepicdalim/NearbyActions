@@ -79,6 +79,7 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
     private var isVisible = false
     private var discoveredDevices: [UUID: Device] = [:]
     private var devicesChanged = false
+    private var lastSignalLog: Date?
     private let logger = Logger(subsystem: "local.nearbyactions.app", category: "Bluetooth")
 
     override init() {
@@ -105,8 +106,8 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
         defaults.set(activeProfile?.uuidString, forKey: "profile")
     }
 
-    @objc private func willSleep() { sleeping = true; reset(); updateScan() }
-    @objc private func didWake() { sleeping = false; reset(); updateScan() }
+    @objc private func willSleep() { sleeping = true; reset(preservePresence: true); updateScan() }
+    @objc private func didWake() { sleeping = false; reset(preservePresence: true); updateScan() }
 
     func setVisible(_ visible: Bool) {
         isVisible = visible
@@ -126,6 +127,7 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
             if !central.isScanning || scanAllowsDuplicates != allowDuplicates {
                 central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates])
                 scanAllowsDuplicates = allowDuplicates
+                logger.notice("Scanning started, selected: \(self.selected != nil), duplicates: \(allowDuplicates)")
             }
             if timer == nil {
                 timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
@@ -139,9 +141,11 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
         }
     }
 
-    func reset() {
+    func reset(preservePresence: Bool = false) {
         if isVisible { objectWillChange.send() }
-        engine.reset(); signalFilter.reset(); actionCooldown.cancelPending(); presence = .unknown; filtered = nil; lastSeen = nil; lastUpdate = nil
+        if preservePresence { engine.cancelPending() } else { engine.reset() }
+        signalFilter.reset(); actionCooldown.cancelPending(); presence = engine.presence; filtered = nil; lastSeen = nil; lastUpdate = nil
+        lastSignalLog = nil
         samples = []; learningCount = 0; history = []
     }
 
@@ -151,10 +155,10 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
         case .poweredOn:
             bluetooth = "Bluetooth on"
             updateScan()
-        case .poweredOff: bluetooth = "Bluetooth is off"; reset(); updateScan()
-        case .unauthorized: bluetooth = "Bluetooth access denied"; reset(); updateScan()
-        case .unsupported: bluetooth = "Bluetooth is unsupported"; reset(); updateScan()
-        default: bluetooth = "Bluetooth unavailable"; reset(); updateScan()
+        case .poweredOff: bluetooth = "Bluetooth is off"; reset(preservePresence: true); updateScan()
+        case .unauthorized: bluetooth = "Bluetooth access denied"; reset(preservePresence: true); updateScan()
+        case .unsupported: bluetooth = "Bluetooth is unsupported"; reset(preservePresence: true); updateScan()
+        default: bluetooth = "Bluetooth unavailable"; reset(preservePresence: true); updateScan()
         }
     }
 
@@ -172,6 +176,10 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
             devicesChanged = true
         }
         if isSelected && !sleeping {
+            if lastSignalLog.map({ now.timeIntervalSince($0) >= 30 }) ?? true {
+                logger.notice("Selected device signal: \(raw) dBm, presence: \(self.presence.rawValue, privacy: .public)")
+                lastSignalLog = now
+            }
             lastSeen = now
             if lastUpdate.map({ now.timeIntervalSince($0) >= 1 }) ?? true { ingest(Double(raw), now: now) }
         }
@@ -206,6 +214,7 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
             presence = engine.presence
         }
         if let event {
+            logger.notice("Presence changed: \(event.rawValue, privacy: .public), signal: \(signal), threshold: \(self.effectiveThreshold)")
             actionCooldown.cancelPending()
             trigger(event, now: now)
         }
@@ -244,18 +253,23 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
 
     private func trigger(_ event: Presence, now: Date) {
         let action = event == .away ? settings.away : settings.back
-        guard action.enabled, !action.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, scheduleAllows(now) else { return }
+        guard action.enabled else { feedback = "Shortcut skipped: action is disabled"; logger.notice("Shortcut skipped: action disabled"); return }
+        guard !action.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { feedback = "Shortcut skipped: no shortcut name"; logger.notice("Shortcut skipped: no name"); return }
+        guard scheduleAllows(now) else { feedback = "Shortcut skipped: outside schedule"; logger.notice("Shortcut skipped: schedule"); return }
         guard actionCooldown.request(event, now: now, cooldown: settings.cooldown) else {
             feedback = "Shortcut waiting for cooldown"
+            logger.notice("Shortcut deferred: cooldown")
             return
         }
         if action.skipLocked {
             guard let session = CGSessionCopyCurrentDictionary() as? [String: Any], let locked = session["CGSSessionScreenIsLocked"] as? Bool else {
                 feedback = "Shortcut skipped: screen lock state is unknown"
+                logger.notice("Shortcut skipped: lock state unknown")
                 return
             }
             guard !locked else {
                 feedback = "Shortcut skipped: screen is locked"
+                logger.notice("Shortcut skipped: screen locked")
                 return
             }
         }
@@ -271,9 +285,12 @@ final class Monitor: NSObject, ObservableObject, CBCentralManagerDelegate {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         process.terminationHandler = { [weak self] process in
-            DispatchQueue.main.async { self?.feedback = process.terminationStatus == 0 ? "Shortcut completed: \(name)" : "Shortcut failed: \(name)" }
+            DispatchQueue.main.async {
+                self?.logger.notice("Shortcut finished with status: \(process.terminationStatus)")
+                self?.feedback = process.terminationStatus == 0 ? "Shortcut completed: \(name)" : "Shortcut failed: \(name)"
+            }
         }
-        do { try process.run(); feedback = "Running: \(name)" } catch { feedback = "Could not run shortcut: \(error.localizedDescription)" }
+        do { try process.run(); logger.notice("Shortcut started"); feedback = "Running: \(name)" } catch { logger.error("Could not start shortcut: \(error.localizedDescription)"); feedback = "Could not run shortcut: \(error.localizedDescription)" }
     }
 
     var profileName: String {
